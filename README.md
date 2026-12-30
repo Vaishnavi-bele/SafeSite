@@ -48,7 +48,7 @@ Create a `.env` file in the project root if you want Telegram alerts or a custom
 ```env
 API_URL=http://localhost:8000
 TELEGRAM_BOT_TOKEN=your_bot_token_here
-TELEGRAM_CHAT_ID=-1001234567890
+TELEGRAM_CHAT_ID=your_group_chat_token_id
 ```
 
 ---
