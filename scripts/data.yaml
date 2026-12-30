@@ -1,0 +1,14 @@
+# 5-class SafeSite dataset (symlinks to original images + filtered/remapped labels)
+# Train list oversamples images containing no_helmet / no_vest 2x to balance classes.
+# Val split is untouched so recall and mAP metrics are honest.
+
+path: /Users/suyash/Desktop/CDAC/safesite_main/dataset_5class
+train: train_oversampled.txt
+val: images/val
+
+names:
+  0: helmet
+  1: vest
+  2: Person
+  3: no_helmet
+  4: no_vest
