@@ -1,14 +1,15 @@
-"""Core YOLO inference, per-worker PPE matching, and CSV alert logging."""
+"""Core YOLO inference, high-recall person detection, conflict suppression, and CSV logging."""
 
 import csv
 from datetime import datetime
 import os
 from pathlib import Path
+
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
-# 5-class SafeSite model IDs (matches data.yaml)
+# 5-class SafeSite model IDs (matches scripts/data.yaml)
 TARGET_CLASSES = {
     0: "helmet",
     1: "vest",
@@ -17,38 +18,153 @@ TARGET_CLASSES = {
     4: "no_vest",
 }
 VIOLATION_CLASSES = {
-    "no_helmet": "Missing Helmet",
-    "no_vest": "Missing Safety Vest",
+    "no_helmet": "Helmet",
+    "no_vest": "Vest",
+}
+CONFLICT_PAIRS = {
+    "helmet": "no_helmet",
+    "no_helmet": "helmet",
+    "vest": "no_vest",
+    "no_vest": "vest",
+}
+DISPLAY_LABELS = {
+    "helmet": "HELMET",
+    "vest": "VEST",
+    "no_helmet": "NO HELMET",
+    "no_vest": "NO VEST",
+    "Person": "WORKER",
 }
 ALERT_LOG_PATH = Path("outputs/safety_alerts.csv")
 
-# BGR colors for bounding boxes
+# Crisp Safety & PPE BGR Palette
 COLORS = {
-    "helmet": (40, 180, 70),      # Green
-    "vest": (40, 180, 70),        # Green
-    "Person": (220, 130, 30),     # Blue
-    "no_helmet": (40, 40, 230),   # Red
-    "no_vest": (40, 40, 230),     # Red
-    "SAFE": (40, 180, 70),        # Green
-    "VIOLATION": (40, 40, 230),   # Red
-    "UNKNOWN": (0, 165, 255),     # Orange
+    "helmet": (61, 128, 21),      # Safety Green (#15803D)
+    "vest": (61, 128, 21),        # Safety Green (#15803D)
+    "Person": (192, 101, 21),     # Safety Blue (#1565C0)
+    "no_helmet": (38, 38, 220),   # Safety Red (#DC2626)
+    "no_vest": (38, 38, 220),     # Safety Red (#DC2626)
+    "SAFE": (61, 128, 21),        # Safety Green (#15803D)
+    "VIOLATION": (38, 38, 220),   # Safety Red (#DC2626)
+    "UNKNOWN": (12, 88, 234),     # Safety Orange (#EA580C)
+}
+WORKER_BADGE_TEXT = {
+    "SAFE": "PASS",
+    "VIOLATION": "VIOLATION",
+    "UNKNOWN": "REVIEW",
 }
 
 
-def is_inside_person(person_box: list[int], obj_box: list[int], min_overlap: float = 0.50) -> bool:
-    """Return True if at least `min_overlap` of obj_box lies inside person_box."""
+def _intersection_area(box_a: list[int], box_b: list[int]) -> float:
+    ix = max(0, min(box_a[2], box_b[2]) - max(box_a[0], box_b[0]))
+    iy = max(0, min(box_a[3], box_b[3]) - max(box_a[1], box_b[1]))
+    return float(ix * iy)
+
+
+def _box_area(box: list[int]) -> float:
+    return float(max(0, box[2] - box[0]) * max(0, box[3] - box[1]))
+
+
+def _overlap_ratio(box_a: list[int], box_b: list[int]) -> float:
+    min_area = min(_box_area(box_a), _box_area(box_b))
+    if min_area <= 0:
+        return 0.0
+    return _intersection_area(box_a, box_b) / min_area
+
+
+def _suppress_conflicts(items: list[dict], min_overlap: float = 0.35) -> list[dict]:
+    """Keep only the higher-confidence detection when opposite PPE classes overlap."""
+    ordered = sorted(items, key=lambda d: d["confidence"], reverse=True)
+    kept: list[dict] = []
+    for cand in ordered:
+        opp = CONFLICT_PAIRS.get(cand["label"])
+        conflict = any(
+            k["label"] == opp and _overlap_ratio(cand["bbox"], k["bbox"]) >= min_overlap
+            for k in kept
+        )
+        if not conflict:
+            kept.append(cand)
+    return kept
+
+
+def is_inside_person(
+    person_box: list[int],
+    obj_box: list[int],
+    min_overlap: float = 0.40,
+    is_head_item: bool = False,
+) -> bool:
+    """Return True if at least `min_overlap` of obj_box lies inside person_box.
+
+    Slightly expands the top edge for helmet/no_helmet so tight Person crops
+    still capture hard hats resting on top of a worker's head.
+    """
     px1, py1, px2, py2 = person_box
-    ox1, oy1, ox2, oy2 = obj_box
-    inter_w = max(0, min(px2, ox2) - max(px1, ox1))
-    inter_h = max(0, min(py2, oy2) - max(py1, oy1))
-    obj_area = max(0, ox2 - ox1) * max(0, oy2 - oy1)
-    return obj_area > 0 and (inter_w * inter_h) / obj_area >= min_overlap
+    if is_head_item:
+        h = max(1, py2 - py1)
+        py1 = max(0, int(py1 - h * 0.14))
+    obj_area = _box_area(obj_box)
+    return obj_area > 0 and (_intersection_area([px1, py1, px2, py2], obj_box) / obj_area) >= min_overlap
 
 
-def _draw_label(img: np.ndarray, text: str, x: int, y: int, color: tuple[int, int, int]):
-    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-    cv2.rectangle(img, (x, max(0, y - th - 8)), (x + tw + 6, y), color, -1)
-    cv2.putText(img, text, (x + 3, max(th, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+def _scale_metrics(img: np.ndarray) -> tuple[float, int, int]:
+    short_side = min(img.shape[:2])
+    font_scale = max(0.46, min(0.95, short_side / 920.0))
+    box_thick = max(2, min(5, int(round(short_side / 340.0))))
+    text_thick = max(1, min(2, int(round(short_side / 500.0))))
+    return font_scale, box_thick, text_thick
+
+
+def _draw_label(
+    img: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    color: tuple[int, int, int],
+    font_scale: float = 0.52,
+    text_thick: int = 1,
+) -> None:
+    h, w = img.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, text_thick)
+    pad_x = max(5, int(7 * (font_scale / 0.52)))
+    pad_y = max(3, int(5 * (font_scale / 0.52)))
+    tag_w = tw + pad_x * 2
+    tag_h = th + baseline + pad_y * 2
+
+    tx1 = max(0, min(x, w - tag_w))
+    ty1 = max(0, min(y, h - tag_h)) if y - tag_h < 0 else y - tag_h
+
+    cv2.rectangle(img, (tx1, ty1), (tx1 + tag_w, ty1 + tag_h), color, -1)
+    cv2.putText(
+        img,
+        text,
+        (tx1 + pad_x, ty1 + pad_y + th),
+        font,
+        font_scale,
+        (255, 255, 255),
+        text_thick,
+        cv2.LINE_AA,
+    )
+
+
+def _draw_corner_ticks(
+    img: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    color: tuple[int, int, int],
+    thickness: int,
+) -> None:
+    tick = max(10, min(28, int(min(x2 - x1, y2 - y1) * 0.14)))
+    t = thickness + 2
+    for cx, cy, dx, dy in [
+        (x1, y1, tick, tick),
+        (x2, y1, -tick, tick),
+        (x1, y2, tick, -tick),
+        (x2, y2, -tick, -tick),
+    ]:
+        cv2.line(img, (cx, cy), (cx + dx, cy), color, t, cv2.LINE_AA)
+        cv2.line(img, (cx, cy), (cx, cy + dy), color, t, cv2.LINE_AA)
 
 
 def log_alerts_csv(image_name: str, workers: list[dict], stray_violations: list[str]) -> None:
@@ -77,14 +193,14 @@ def read_recent_alerts(limit: int = 20) -> list[dict]:
 
 
 class SafetyDetector:
-    """Wraps a trained 5-class YOLO model with per-worker PPE compliance checks."""
+    """Wraps the 5-class YOLO model with high-recall person detection and conflict suppression."""
 
     def __init__(self, model_path: str | None = None):
         self.model_path = model_path or os.getenv("MODEL_PATH", "models/best.pt")
         self.model = YOLO(self.model_path) if Path(self.model_path).exists() else None
-        # Use model's own class names when available (works with both 5-class and 12-class weights)
         self.class_map = {
-            cid: name for cid, name in (self.model.names.items() if self.model else TARGET_CLASSES.items())
+            cid: name
+            for cid, name in (self.model.names.items() if self.model else TARGET_CLASSES.items())
             if name in TARGET_CLASSES.values()
         }
 
@@ -95,20 +211,28 @@ class SafetyDetector:
     def detect(
         self,
         image_bgr: np.ndarray,
-        conf: float = 0.30,
-        violation_conf: float = 0.20,
-        imgsz: int = 800,
+        conf: float = 0.28,
+        violation_conf: float = 0.30,
+        person_conf: float = 0.22,
+        imgsz: int = 1280,
     ) -> dict:
-        """Run PPE detection with lower violation_conf for higher no_helmet/no_vest recall."""
+        """Run PPE detection at imgsz=1280 so distant/background workers are detected accurately."""
         if not self.is_loaded:
-            raise FileNotFoundError(f"Model not found at '{self.model_path}'. Run 'python train.py' first.")
+            raise FileNotFoundError(f"Model not found at '{self.model_path}'. Run 'python scripts/train.py' first.")
 
-        run_thresh = min(conf, violation_conf)
-        results = self.model.predict(source=image_bgr, conf=run_thresh, imgsz=imgsz, verbose=False)[0]
+        run_thresh = min(conf, violation_conf, person_conf)
+        results = self.model.predict(
+            source=image_bgr,
+            conf=run_thresh,
+            iou=0.45,
+            imgsz=imgsz,
+            verbose=False,
+        )[0]
         annotated = image_bgr.copy()
+        font_scale, box_thick, text_thick = _scale_metrics(annotated)
 
-        counts = {"Person": 0, "helmet": 0, "vest": 0, "no_helmet": 0, "no_vest": 0}
-        detections, persons, items = [], [], []
+        persons: list[dict] = []
+        raw_items: list[dict] = []
 
         for box in results.boxes:
             cls_id = int(box.cls[0])
@@ -117,30 +241,50 @@ class SafetyDetector:
 
             label = self.class_map[cls_id]
             score = round(float(box.conf[0]), 3)
-            needed = violation_conf if label in VIOLATION_CLASSES else conf
+            if label == "Person":
+                needed = person_conf
+            elif label in VIOLATION_CLASSES:
+                needed = violation_conf
+            else:
+                needed = conf
             if score < needed:
                 continue
 
             bbox = [int(v) for v in box.xyxy[0]]
             det = {"label": label, "confidence": score, "bbox": bbox}
-            counts[label] += 1
-            detections.append(det)
-            (persons if label == "Person" else items).append(det)
+            (persons if label == "Person" else raw_items).append(det)
 
-        matched_indices = set()
-        workers = []
+        # Sort persons left-to-right so worker IDs are deterministic (W-01, W-02, ...)
+        persons.sort(key=lambda d: (d["bbox"][0], d["bbox"][1]))
+
+        # Resolve overlapping opposite PPE predictions (e.g. helmet vs no_helmet on same head)
+        items = _suppress_conflicts(raw_items, min_overlap=0.35)
+        detections = persons + items
+
+        counts = {"Person": len(persons), "helmet": 0, "vest": 0, "no_helmet": 0, "no_vest": 0}
+        for item in items:
+            counts[item["label"]] += 1
+
+        matched_indices: set[int] = set()
+        workers: list[dict] = []
         for idx, person in enumerate(persons, start=1):
             pbox = person["bbox"]
-            has_ppe = set()
-            w_violations = []
+            has_ppe: set[str] = set()
+            w_violations: set[str] = set()
 
             for i, item in enumerate(items):
-                if is_inside_person(pbox, item["bbox"]):
+                is_head = item["label"] in ("helmet", "no_helmet")
+                if is_inside_person(pbox, item["bbox"], min_overlap=0.40, is_head_item=is_head):
                     matched_indices.add(i)
                     if item["label"] in ("helmet", "vest"):
                         has_ppe.add(item["label"])
                     elif item["label"] in VIOLATION_CLASSES:
-                        w_violations.append(VIOLATION_CLASSES[item["label"]])
+                        w_violations.add(VIOLATION_CLASSES[item["label"]])
+
+            if "Helmet" in w_violations and "helmet" in has_ppe:
+                w_violations.discard("Helmet")
+            if "Vest" in w_violations and "vest" in has_ppe:
+                w_violations.discard("Vest")
 
             if w_violations:
                 w_status = "VIOLATION"
@@ -153,7 +297,7 @@ class SafetyDetector:
                 "worker_id": idx,
                 "status": w_status,
                 "ppe_found": sorted(has_ppe),
-                "violations": sorted(set(w_violations)),
+                "violations": sorted(w_violations),
                 "bbox": pbox,
             })
 
@@ -163,38 +307,114 @@ class SafetyDetector:
             if i not in matched_indices and item["label"] in VIOLATION_CLASSES
         })
 
+        # Draw PPE / violation boxes
+        item_thick = max(1, box_thick - 1)
         for item in items:
             x1, y1, x2, y2 = item["bbox"]
             color = COLORS[item["label"]]
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-            _draw_label(annotated, f"{item['label']} {item['confidence']:.2f}", x1, y1, color)
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, item_thick, cv2.LINE_AA)
+            _draw_label(
+                annotated,
+                DISPLAY_LABELS.get(item["label"], item["label"].upper()),
+                x1,
+                y1,
+                color,
+                font_scale=max(0.40, font_scale * 0.84),
+                text_thick=text_thick,
+            )
 
+        # Draw worker frames with industrial corner ticks
         for w in workers:
             x1, y1, x2, y2 = w["bbox"]
             color = COLORS[w["status"]]
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3)
-            _draw_label(annotated, f"Worker {w['worker_id']}: {w['status']}", x1, y1, color)
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, box_thick, cv2.LINE_AA)
+            _draw_corner_ticks(annotated, x1, y1, x2, y2, color, box_thick)
+            badge = WORKER_BADGE_TEXT.get(w["status"], w["status"])
+            _draw_label(
+                annotated,
+                f"W-{w['worker_id']:02d} {badge}",
+                x1,
+                y1,
+                color,
+                font_scale=font_scale,
+                text_thick=text_thick,
+            )
 
-        violations = []
+        missing_gear: list[str] = []
         if counts["no_helmet"] > 0:
-            violations.append(f"Missing Helmet ({counts['no_helmet']})")
+            missing_gear.append("Helmet")
         if counts["no_vest"] > 0:
-            violations.append(f"Missing Safety Vest ({counts['no_vest']})")
+            missing_gear.append("Vest")
+        violations = [f"Missing {g}" for g in missing_gear]
 
-        if any(w["status"] == "VIOLATION" for w in workers) or stray_violations:
+        safe_workers = sum(1 for w in workers if w["status"] == "SAFE")
+        violation_workers = sum(1 for w in workers if w["status"] == "VIOLATION")
+        unknown_workers = sum(1 for w in workers if w["status"] == "UNKNOWN")
+        total_workers = len(workers)
+        decided = safe_workers + violation_workers
+        compliance_rate = round((safe_workers / decided) * 100) if decided > 0 else (100 if total_workers == 0 else 0)
+
+        if violation_workers > 0 or stray_violations:
             overall_status = "VIOLATION"
-        elif any(w["status"] == "SAFE" for w in workers):
+        elif safe_workers > 0:
             overall_status = "SAFE"
         else:
             overall_status = "UNKNOWN" if workers else "SAFE"
 
-        ok, jpeg = cv2.imencode(".jpg", annotated)
+        ok, jpeg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         return {
             "status": overall_status,
             "counts": counts,
             "workers": workers,
+            "items": items,
             "violations": violations,
+            "missing_gear": missing_gear,
             "stray_violations": stray_violations,
             "detections": detections,
+            "summary": {
+                "total_workers": total_workers,
+                "safe_workers": safe_workers,
+                "violation_workers": violation_workers,
+                "unknown_workers": unknown_workers,
+                "compliance_rate": compliance_rate,
+            },
             "annotated_bytes": jpeg.tobytes() if ok else b"",
+            "annotated_frame": annotated,
         }
+
+    def render_frame(self, image_bgr: np.ndarray, workers: list[dict], items: list[dict]) -> np.ndarray:
+        """Re-render a frame cleanly with stabilized worker IDs and temporally confirmed statuses."""
+        annotated = image_bgr.copy()
+        font_scale, box_thick, text_thick = _scale_metrics(annotated)
+        item_thick = max(1, box_thick - 1)
+
+        for item in items:
+            x1, y1, x2, y2 = item["bbox"]
+            color = COLORS[item["label"]]
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, item_thick, cv2.LINE_AA)
+            _draw_label(
+                annotated,
+                DISPLAY_LABELS.get(item["label"], item["label"].upper()),
+                x1,
+                y1,
+                color,
+                font_scale=max(0.40, font_scale * 0.84),
+                text_thick=text_thick,
+            )
+
+        for w in workers:
+            x1, y1, x2, y2 = w["bbox"]
+            color = COLORS[w["status"]]
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, box_thick, cv2.LINE_AA)
+            _draw_corner_ticks(annotated, x1, y1, x2, y2, color, box_thick)
+            badge = WORKER_BADGE_TEXT.get(w["status"], w["status"])
+            _draw_label(
+                annotated,
+                f"W-{w['worker_id']:02d} {badge}",
+                x1,
+                y1,
+                color,
+                font_scale=font_scale,
+                text_thick=text_thick,
+            )
+        return annotated
