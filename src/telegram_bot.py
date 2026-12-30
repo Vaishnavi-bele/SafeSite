@@ -8,15 +8,15 @@ load_dotenv()
 
 
 def is_configured() -> bool:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "9238690411:AAHpVv764Ztely12qOQDThddbGdsEUn0xR8")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "-5385077720")
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "your_bot_token")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "your_group_chat_tokens")
     return bool(token and chat_id and "your_" not in token and "your_" not in chat_id)
 
 
 def send_safety_alert(image_bytes: bytes, violations: list[str], counts: dict) -> tuple[bool, str]:
     """Send an annotated violation image and summary message to a Telegram group."""
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "9238690411:AAHpVv764Ztely12qOQDThddbGdsEUn0xR8")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "-5385077720")
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "your_bot_tokens")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "your_group_chat_tokens")
 
     if not is_configured():
         return False, "Telegram not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env"
